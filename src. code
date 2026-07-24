@@ -1,0 +1,136 @@
+function EasyVoiceGUI
+    % --- Create a simple, clean window ---
+    fig = uifigure('Name', 'Voice Access System', 'Position', [100, 100, 600, 650]);
+    
+    % --- Simple Control & Status Layout (Top) ---
+    btnRecord = uibutton(fig, 'Text', '🎙 CLICK TO START', 'Position', [40, 560, 200, 50], ...
+        'FontSize', 14, 'FontWeight', 'bold', 'BackgroundColor', [0.2 0.6 1.0], 'FontColor', [1 1 1], ...
+        'ButtonPushedFcn', @(~,~) runRecognition());
+    
+    lblStatus = uilabel(fig, 'Text', 'Ready to test...', 'Position', [260, 560, 300, 50], ...
+        'FontSize', 18, 'FontWeight', 'bold', 'HorizontalAlignment', 'center');
+
+    % --- Simple Axes Layout (Middle & Bottom) ---
+    axTest = uiaxes(fig, 'Position', [40, 300, 520, 220]);
+    title(axTest, 'Your Voice Frequency Spectrum');
+    xlabel(axTest, 'Frequency (Hz)'); ylabel(axTest, 'Magnitude');
+    axTest.XLim = [0 3000]; grid(axTest, 'on');
+    
+    axMatch = uiaxes(fig, 'Position', [40, 40, 520, 220]);
+    title(axMatch, 'Best Match Reference Spectrum');
+    xlabel(axMatch, 'Frequency (Hz)'); ylabel(axMatch, 'Magnitude');
+    axMatch.XLim = [0 3000]; grid(axMatch, 'on');
+
+    % --- Core Recognition Logic (Unchanged Math) ---
+    function runRecognition()
+        fs = 8000;
+        
+        % --- FIX: extensions were '.mp4' but the code (and error message)
+        % expect '.wav' reference recordings. Loading .mp4 audio tracks
+        % with audioread is unreliable/unsupported on most setups, so this
+        % was the main reason recognition would fail even with correct files.
+        try
+            [s1, fs1] = audioread('open_1.wav');
+            [s2, fs2] = audioread('open_2.wav');
+            [s3, fs3] = audioread('open_3.wav');
+        catch
+            uialert(fig, 'Missing reference .wav files in current folder!', 'Error');
+            lblStatus.Text = 'Ready to test...';   % FIX: reset status so a failed load doesn't strand the UI on a stale message
+            return;
+        end
+        
+        % Resample & Convert to Mono
+        if fs1 ~= fs, s1 = resample(s1, fs, fs1); end
+        if fs2 ~= fs, s2 = resample(s2, fs, fs2); end
+        if fs3 ~= fs, s3 = resample(s3, fs, fs3); end
+        if size(s1, 2) > 1, s1 = mean(s1, 2); end
+        if size(s2, 2) > 1, s2 = mean(s2, 2); end
+        if size(s3, 2) > 1, s3 = mean(s3, 2); end
+        
+        % --- FIX: safe normalize to avoid divide-by-zero if a reference
+        % file is silent/corrupted (max(abs(.)) == 0)
+        safeNorm = @(x) x / max(max(abs(x)), eps);
+        s1 = safeNorm(s1); s2 = safeNorm(s2); s3 = safeNorm(s3);
+        
+        % Voice Recording Sequence
+        lblStatus.Text = 'Get ready...';
+        drawnow; pause(0.8);
+        
+        lblStatus.Text = '🔴 SPEAK NOW!';
+        drawnow;
+        
+        try
+            recObj = audiorecorder(fs, 16, 1);
+            recordblocking(recObj, 1.5);
+        catch
+            % --- FIX: no error handling existed around audiorecorder;
+            % on machines with no mic / blocked mic permissions this used
+            % to throw an uncaught error and freeze the app.
+            uialert(fig, 'Could not access microphone.', 'Recording Error');
+            lblStatus.Text = 'Ready to test...';
+            return;
+        end
+        
+        lblStatus.Text = 'Analyzing voice...';
+        drawnow;
+        
+        test_voice = getaudiodata(recObj);
+        if isempty(test_voice) || max(abs(test_voice)) == 0
+            lblStatus.Text = 'Recording failed!';
+            return;
+        end
+        test_voice = safeNorm(test_voice);
+        
+        % DSP Feature Extraction (Your exact math rules)
+        frame_len = 400; 
+        hop_size = 200;  
+        get_features = @(audio) reshape(abs(fft(buffer(audio, frame_len, frame_len-hop_size), 512)), [], 1);
+        
+        test_features = get_features(test_voice);
+        feat1 = get_features(s1);
+        feat2 = get_features(s2);
+        feat3 = get_features(s3);
+        
+        max_len = max([length(test_features), length(feat1), length(feat2), length(feat3)]);
+        pad = @(v) [v; zeros(max_len - length(v), 1)];
+        test_features = pad(test_features);
+        database = {pad(feat1), pad(feat2), pad(feat3)};
+        
+        % Cross-Correlation 
+        max_scores = zeros(1, 3);
+        for i = 1:3
+            correlation_result = xcorr(test_features, database{i}, 'coeff');
+            max_scores(i) = max(correlation_result);
+        end
+        
+        % Final Decision Making
+        [best_score, best_match_index] = max(max_scores);
+        threshold = 0.60; 
+        
+        if best_score >= threshold
+            lblStatus.Text = sprintf('ACCESS GRANTED! (%.1f%%)', best_score * 100);
+        else
+            lblStatus.Text = sprintf('ACCESS DENIED! (%.1f%%)', best_score * 100);
+        end
+        
+        % Graphics Plotting Updates
+        raw_signals = {s1, s2, s3};
+        best_match_signal = raw_signals{best_match_index};
+        N_plot = 1024;
+        
+        fft_test = abs(fft(test_voice, N_plot));
+        fft_match = abs(fft(best_match_signal, N_plot));
+        
+        fft_test = fft_test(1:N_plot/2);
+        fft_match = fft_match(1:N_plot/2);
+        freq_axis = (0:N_plot/2-1) * (fs / N_plot);
+        
+        plot(axTest, freq_axis, fft_test, 'b', 'LineWidth', 1.5);
+        axTest.XLim = [0 3000]; grid(axTest, 'on');
+        title(axTest, 'Your Voice Frequency Spectrum');   % FIX: title was getting wiped after plot() reset axes properties; re-set it
+        
+        plot(axMatch, freq_axis, fft_match, 'r', 'LineWidth', 1.5);
+        axMatch.XLim = [0 3000]; grid(axMatch, 'on');
+        title(axMatch, ['Best Match Reference Spectrum (Sample ', num2str(best_match_index), ')']);
+    end
+end
